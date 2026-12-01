@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAM 3 Playground</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66;
+    --border: #e2e2dd; --accent: #2f6fde; --accent-text: #fff; --danger: #c43d3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151514; --panel: #1f1f1d; --text: #ececea; --muted: #9a9a94;
+            --border: #34342f; --accent: #5b8ff0; --accent-text: #0b0b0a; --danger: #e06666; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--border); display: flex;
+           align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  #status { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: 320px 1fr; gap: 20px; padding: 20px 24px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 16px; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .side { display: flex; flex-direction: column; gap: 16px; align-self: start; }
+  label { font-size: 13px; color: var(--muted); display: block; margin-bottom: 6px; }
+  input[type=text] { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+                     background: var(--bg); color: var(--text); font: inherit; }
+  input[type=range] { width: 100%; }
+  button { padding: 9px 14px; border-radius: 8px; border: 0; background: var(--accent);
+           color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer; width: 100%; }
+  button:disabled { opacity: .5; cursor: default; }
+  .drop { border: 2px dashed var(--border); border-radius: 10px; padding: 22px 12px; text-align: center;
+          color: var(--muted); cursor: pointer; transition: border-color .15s; }
+  .drop.over { border-color: var(--accent); color: var(--text); }
+  .row { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
+  .stage { position: relative; min-height: 360px; display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100%; height: auto; border-radius: 8px; display: block; }
+  .empty { color: var(--muted); }
+  ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  li { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+  .count { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .err { color: var(--danger); font-size: 13px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .verdict { font-size: 20px; font-weight: 700; text-transform: capitalize; }
+  .bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--border); }
+  .bar span { display: block; height: 100%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SAM 3 · segmentación por texto</h1>
+  <span id="status">Conectando…</span>
+</header>
+<main>
+  <section class="side">
+    <div class="panel">
+      <div class="drop" id="drop">Arrastra una imagen o haz clic<input type="file" id="file" accept="image/*" hidden></div>
+    </div>
+    <div class="panel">
+      <label>Salud del cultivo</label>
+      <button id="crop" disabled>Analizar cultivo</button>
+      <div class="hint">Separa la vegetación del suelo con SAM 3 y mide qué tan verde está la vegetación (índice VARI).</div>
+      <div id="cropres" hidden style="margin-top:12px">
+        <div id="verdict" class="verdict"></div>
+        <div id="explain" class="hint" style="margin:4px 0 10px"></div>
+        <div class="bar" id="bar"></div>
+        <ul id="croplegend" style="margin-top:10px"></ul>
+        <div class="row" style="margin-top:10px"><span>VARI medio vegetación</span><span id="vari"></span></div>
+        <div class="row" style="margin-top:4px"><span>Tiempo</span><span id="croptime"></span></div>
+      </div>
+      <div id="croperr" class="err"></div>
+    </div>
+    <div class="panel">
+      <label for="prompts">Segmentación libre: conceptos separados por coma</label>
+      <input type="text" id="prompts" value="person, car" placeholder="person, dog, red car">
+      <div class="hint">Funciona mejor en inglés y con frases cortas.</div>
+      <div style="height:12px"></div>
+      <div class="row"><span>Umbral de confianza</span><span id="thv">0.50</span></div>
+      <input type="range" id="th" min="0.05" max="0.95" step="0.05" value="0.5">
+      <div style="height:12px"></div>
+      <button id="run" disabled>Segmentar</button>
+      <div id="err" class="err"></div>
+    </div>
+    <div class="panel">
+      <label>Resultados</label>
+      <ul id="legend"><li class="empty">—</li></ul>
+      <div class="row" style="margin-top:10px"><span id="timing"></span></div>
+    </div>
+  </section>
+  <section class="panel stage">
+    <span class="empty" id="placeholder">Sube una imagen para empezar</span>
+    <canvas id="cv" hidden></canvas>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f032e6","#bfef45","#469990","#9a6324"];
+let img = null, imageId = null, lastResults = null, ready = false, currentFile = null;
+
+// Cloud Run puede atender cada petición en una instancia distinta: si la imagen no está en
+// su caché (404), se vuelve a subir y se reintenta una vez.
+async function upload(file) {
+  const fd = new FormData(); fd.append("file", file);
+  const r = await fetch("/images", { method: "POST", body: fd });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+async function postJSON(path, body) {
+  const send = () => fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, image_id: imageId }) });
+  let r = await send();
+  if (r.status === 404 && currentFile) { imageId = (await upload(currentFile)).image_id; r = await send(); }
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+
+async function poll() {
+  try {
+    const r = await (await fetch("/health")).json();
+    ready = r.ready;
+    $("status").textContent = r.ready ? `Modelo ${r.variant} listo · ${r.device === "cuda" ? "GPU" : "CPU"}` : "Cargando modelo…";
+  } catch { $("status").textContent = "Servidor no disponible"; }
+  updateBtn();
+  if (!ready) setTimeout(poll, 2000);
+}
+function updateBtn() { $("run").disabled = $("crop").disabled = !(ready && imageId); }
+
+let cropOverlay = null;
+const CROP = [
+  ["sana_pct", "Vegetación sana", "rgb(46,160,67)"],
+  ["estresada_pct", "Vegetación estresada", "rgb(230,160,20)"],
+  ["suelo_pct", "Suelo", "rgb(170,90,40)"],
+  ["otro_pct", "Otro", "var(--border)"],
+];
+const VERDICT_COLOR = { "saludable": "rgb(46,160,67)", "saludable con baja cobertura": "rgb(120,160,40)",
+  "estrés moderado": "rgb(230,160,20)", "estrés severo": "rgb(210,90,30)", "árido": "rgb(170,90,40)" };
+
+async function analyzeCrop() {
+  if (!imageId) return;
+  $("crop").disabled = $("run").disabled = true; $("croperr").textContent = "";
+  $("crop").textContent = "Analizando… (varios prompts, en CPU tarda)";
+  try {
+    const d = await postJSON("/analyze/crops", {});
+    cropOverlay = await loadImg("data:image/png;base64," + d.overlay_png);
+    lastResults = null; draw();
+    $("cropres").hidden = false;
+    $("verdict").textContent = d.verdict; $("verdict").style.color = VERDICT_COLOR[d.verdict] || "inherit";
+    $("explain").textContent = d.explanation;
+    $("bar").innerHTML = CROP.map(([k, , c]) => `<span style="width:${Math.max(0, d.coverage[k])}%;background:${c}"></span>`).join("");
+    $("croplegend").innerHTML = CROP.map(([k, n, c]) =>
+      `<li><span class="sw" style="background:${c}"></span>${n}<span class="count">${d.coverage[k]}%</span></li>`).join("");
+    $("vari").textContent = d.vari_medio_vegetacion ?? "—";
+    $("croptime").textContent = d.seconds + " s";
+  } catch (e) { $("croperr").textContent = e.message; }
+  $("crop").textContent = "Analizar cultivo";
+  updateBtn();
+}
+
+const drop = $("drop");
+drop.onclick = () => $("file").click();
+$("file").onchange = e => e.target.files[0] && load(e.target.files[0]);
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); e.dataTransfer.files[0] && load(e.dataTransfer.files[0]); };
+
+async function load(file) {
+  $("err").textContent = ""; imageId = null; lastResults = null; updateBtn();
+  drop.textContent = "Codificando imagen… (en CPU puede tardar minutos, en GPU segundos)";
+  try {
+    const info = await upload(file);
+    currentFile = file;
+    img = await loadImg(URL.createObjectURL(file));
+    imageId = info.image_id;
+    const cv = $("cv"); cv.width = info.width; cv.height = info.height; cv.hidden = false;
+    $("placeholder").hidden = true;
+    draw();
+    drop.textContent = `${file.name} · codificada en ${info.encode_seconds}s — cambia de imagen aquí`;
+    $("legend").innerHTML = '<li class="empty">—</li>';
+    cropOverlay = null; $("cropres").hidden = true;
+    updateBtn();
+    analyzeCrop();
+  } catch (e) { $("err").textContent = e.message; drop.textContent = "Arrastra una imagen o haz clic"; }
+}
+
+function loadImg(src) { return new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = src; }); }
+
+async function run() {
+  if (!imageId) return;
+  const prompts = $("prompts").value.split(",").map(s => s.trim()).filter(Boolean);
+  if (!prompts.length) return;
+  $("run").disabled = true; $("err").textContent = ""; $("timing").textContent = "Segmentando…";
+  try {
+    const data = await postJSON("/segment", { prompts, threshold: +$("th").value });
+    for (const res of data.results)
+      for (const d of res.detections) d.maskImg = await loadImg("data:image/png;base64," + d.mask_png);
+    lastResults = data.results;
+    $("timing").textContent = `Decoder: ${data.seconds}s`;
+    draw(); legend();
+  } catch (e) { $("err").textContent = e.message; $("timing").textContent = ""; }
+  updateBtn();
+}
+
+function draw() {
+  const cv = $("cv"), ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  if (cropOverlay && !lastResults) { ctx.drawImage(cropOverlay, 0, 0, cv.width, cv.height); return; }
+  if (!lastResults) return;
+  const off = document.createElement("canvas"); off.width = cv.width; off.height = cv.height;
+  const o = off.getContext("2d");
+  const lw = Math.max(2, cv.width / 400), fs = Math.max(12, cv.width / 60);
+  lastResults.forEach((res, pi) => {
+    const color = COLORS[pi % COLORS.length];
+    for (const d of res.detections) {
+      o.globalCompositeOperation = "source-over"; o.clearRect(0, 0, off.width, off.height);
+      o.drawImage(d.maskImg, 0, 0);
+      o.globalCompositeOperation = "source-in"; o.fillStyle = color; o.fillRect(0, 0, off.width, off.height);
+      ctx.globalAlpha = 0.45; ctx.drawImage(off, 0, 0); ctx.globalAlpha = 1;
+      const [x0, y0, x1, y1] = d.box;
+      ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      const label = `${res.prompt} ${(d.score * 100).toFixed(0)}%`;
+      ctx.font = `600 ${fs}px system-ui`; const tw = ctx.measureText(label).width;
+      ctx.fillStyle = color; ctx.fillRect(x0, Math.max(0, y0 - fs - 6), tw + 10, fs + 6);
+      ctx.fillStyle = "#fff"; ctx.fillText(label, x0 + 5, Math.max(fs, y0 - 5));
+    }
+  });
+}
+
+function legend() {
+  $("legend").innerHTML = lastResults.map((r, i) =>
+    `<li><span class="sw" style="background:${COLORS[i % COLORS.length]}"></span>${escapeHtml(r.prompt)}<span class="count">${r.detections.length}</span></li>`
+  ).join("") || '<li class="empty">—</li>';
+}
+function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+$("run").onclick = run;
+$("crop").onclick = analyzeCrop;
+$("prompts").onkeydown = e => { if (e.key === "Enter") run(); };
+$("th").oninput = () => $("thv").textContent = (+$("th").value).toFixed(2);
+$("th").onchange = run;
+poll();
+</script>
+</body>
+</html>

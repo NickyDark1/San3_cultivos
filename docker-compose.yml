@@ -1,0 +1,23 @@
+# Uso local (CPU). En Cloud Run se usa el Dockerfile directamente.
+services:
+  sam3:
+    build:
+      context: .
+      args:
+        ORT_PACKAGE: "onnxruntime==1.22.0"   # CPU: imagen mucho más liviana
+        BAKE_MODELS: "0"                     # local: los modelos van al volumen
+    image: sam3-cultivos:cpu
+    container_name: sam3
+    ports:
+      - "8000:8080"
+    environment:
+      SAM3_VARIANT: q4          # q4 (recomendado), uint8, int8, fp32. q4f16/fp16 fallan en ORT
+      SAM3_DEVICE: auto         # auto | cpu | cuda
+      SAM3_THREADS: "0"         # 0 = todos los núcleos
+      SAM3_IMAGE_CACHE: "3"     # imágenes codificadas en RAM (~110 MB c/u)
+    volumes:
+      - sam3-models:/models
+    restart: unless-stopped
+
+volumes:
+  sam3-models:
