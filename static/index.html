@@ -47,6 +47,10 @@
   .verdict { font-size: 20px; font-weight: 700; text-transform: capitalize; }
   .bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--border); }
   .bar span { display: block; height: 100%; }
+  /* barra de tonos 40°..100° bajo el slider, para ver dónde está el corte */
+  .hue input { width: 100%; }
+  .hue::after { content: ""; display: block; height: 6px; border-radius: 3px; margin-top: 2px;
+    background: linear-gradient(90deg, hsl(40,70%,50%), hsl(55,70%,50%), hsl(70,60%,42%), hsl(85,55%,40%), hsl(100,55%,38%)); }
 </style>
 </head>
 <body>
@@ -62,16 +66,38 @@
     <div class="panel">
       <label>Salud del cultivo</label>
       <button id="crop" disabled>Analizar cultivo</button>
-      <div class="hint">Separa la vegetación del suelo con SAM 3 y mide qué tan verde está la vegetación (índice VARI).</div>
+      <div class="hint">SAM 3 separa plantas y suelo; el color (tono) de cada píxel decide si la planta está verde, amarilla o seca. La tierra que asoma entre las hojas se cuenta como suelo.</div>
       <div id="cropres" hidden style="margin-top:12px">
         <div id="verdict" class="verdict"></div>
         <div id="explain" class="hint" style="margin:4px 0 10px"></div>
         <div class="bar" id="bar"></div>
         <ul id="croplegend" style="margin-top:10px"></ul>
-        <div class="row" style="margin-top:10px"><span>VARI medio vegetación</span><span id="vari"></span></div>
-        <div class="row" style="margin-top:4px"><span>Tiempo</span><span id="croptime"></span></div>
+        <details style="margin-top:10px">
+          <summary class="hint" style="cursor:pointer">Detalle</summary>
+          <div class="row" style="margin-top:6px"><span>Hojas amarillentas</span><span id="d_yellow"></span></div>
+          <div class="row"><span>Hojas secas / marrones</span><span id="d_dry"></span></div>
+          <div class="row"><span>Tierra entre plantas</span><span id="d_gap"></span></div>
+          <div class="row"><span>Sombra o sin color</span><span id="d_shadow"></span></div>
+          <div class="row"><span>VARI medio (informativo)</span><span id="vari"></span></div>
+          <div class="row"><span>Color del suelo aprendido</span><span id="d_soil"></span></div>
+        </details>
+        <div class="row" style="margin-top:6px"><span>Tiempo</span><span id="croptime"></span></div>
       </div>
       <div id="croperr" class="err"></div>
+    </div>
+    <div class="panel">
+      <label>Calibración</label>
+      <div class="row"><span>Verde desde (tono)</span><span id="huev">60°</span></div>
+      <div class="hue"><input type="range" id="hue" min="40" max="100" step="1" value="60"></div>
+      <div class="hint">Sube si se cuentan como sanas hojas que ya amarillean; baja si las fotos salen cálidas o con bruma y las plantas verdes salen estresadas.</div>
+      <div style="height:10px"></div>
+      <div class="row"><span>Tolerancia "tierra entre plantas"</span><span id="soilv">4</span></div>
+      <input type="range" id="soilsim" min="0" max="16" step="0.5" value="4">
+      <div class="hint">Más alto = más píxeles marrones dentro de las plantas se consideran tierra (no hoja seca).</div>
+      <div style="height:10px"></div>
+      <div class="row"><span>Umbral SAM 3</span><span id="samv">0.35</span></div>
+      <input type="range" id="samth" min="0.1" max="0.8" step="0.05" value="0.35">
+      <div class="hint">Más bajo detecta más plantas (más lento: vuelve a correr el modelo).</div>
     </div>
     <div class="panel">
       <label for="prompts">Segmentación libre: conceptos separados por coma</label>
@@ -136,14 +162,15 @@ const CROP = [
   ["otro_pct", "Otro", "var(--border)"],
 ];
 const VERDICT_COLOR = { "saludable": "rgb(46,160,67)", "saludable con baja cobertura": "rgb(120,160,40)",
-  "estrés moderado": "rgb(230,160,20)", "estrés severo": "rgb(210,90,30)", "árido": "rgb(170,90,40)" };
+  "estrés moderado": "rgb(230,160,20)", "estrés severo": "rgb(210,90,30)", "árido": "rgb(170,90,40)", "sin cultivo detectado": "var(--muted)" };
 
 async function analyzeCrop() {
   if (!imageId) return;
   $("crop").disabled = $("run").disabled = true; $("croperr").textContent = "";
-  $("crop").textContent = "Analizando… (varios prompts, en CPU tarda)";
+  $("crop").textContent = "Analizando…";
   try {
-    const d = await postJSON("/analyze/crops", {});
+    const d = await postJSON("/analyze/crops", {
+      hue_healthy: +$("hue").value, soil_similarity: +$("soilsim").value, threshold: +$("samth").value });
     cropOverlay = await loadImg("data:image/png;base64," + d.overlay_png);
     lastResults = null; draw();
     $("cropres").hidden = false;
@@ -153,7 +180,12 @@ async function analyzeCrop() {
     $("croplegend").innerHTML = CROP.map(([k, n, c]) =>
       `<li><span class="sw" style="background:${c}"></span>${n}<span class="count">${d.coverage[k]}%</span></li>`).join("");
     $("vari").textContent = d.vari_medio_vegetacion ?? "—";
-    $("croptime").textContent = d.seconds + " s";
+    $("d_yellow").textContent = d.detalle.amarillenta_pct + "%";
+    $("d_dry").textContent = d.detalle.seca_pct + "%";
+    $("d_gap").textContent = d.detalle.tierra_entre_plantas_pct + "%";
+    $("d_shadow").textContent = d.detalle.sombra_o_sin_color_pct + "%";
+    $("d_soil").textContent = d.detalle.color_de_suelo_aprendido ? "sí" : "no (poco suelo visible)";
+    $("croptime").textContent = d.seconds + " s" + (d.mascaras_en_cache ? " (solo color)" : "");
   } catch (e) { $("croperr").textContent = e.message; }
   $("crop").textContent = "Analizar cultivo";
   updateBtn();
@@ -238,6 +270,11 @@ function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<":
 
 $("run").onclick = run;
 $("crop").onclick = analyzeCrop;
+// Calibración: al soltar el slider se recalcula (hue/suelo solo recalculan color: casi instantáneo)
+for (const [id, out, fmt] of [["hue", "huev", v => v + "°"], ["soilsim", "soilv", v => v], ["samth", "samv", v => (+v).toFixed(2)]]) {
+  $(id).oninput = () => $(out).textContent = fmt($(id).value);
+  $(id).onchange = () => imageId && analyzeCrop();
+}
 $("prompts").onkeydown = e => { if (e.key === "Enter") run(); };
 $("th").oninput = () => $("thv").textContent = (+$("th").value).toFixed(2);
 $("th").onchange = run;

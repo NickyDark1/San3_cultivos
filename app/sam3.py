@@ -52,8 +52,38 @@ def ensure_models(model_dir: Path, variant: str) -> None:
     )
 
 
+def gpu_count() -> int:
+    """Cuenta GPUs preguntando al driver NVIDIA (libcuda). 0 si no hay driver o GPU.
+
+    Necesario porque onnxruntime-gpu lista CUDAExecutionProvider aunque no haya GPU,
+    y crear la sesión CUDA sin driver puede tumbar el proceso (segfault).
+    """
+    import ctypes
+
+    for name in ("libcuda.so.1", "libcuda.so", "nvcuda.dll"):
+        try:
+            cuda = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    else:
+        return 0
+    try:
+        if cuda.cuInit(0) != 0:
+            return 0
+        n = ctypes.c_int(0)
+        if cuda.cuDeviceGetCount(ctypes.byref(n)) != 0:
+            return 0
+        return n.value
+    except Exception:
+        return 0
+
+
 def pick_providers(device: str = "auto") -> list:
-    """auto: CUDA si onnxruntime-gpu la ve, si no CPU. cpu/cuda fuerzan."""
+    """auto: CUDA si hay GPU NVIDIA y onnxruntime-gpu la soporta; si no CPU. cpu/cuda fuerzan."""
+    if device != "cpu" and gpu_count() == 0:
+        log.info("No se detectó GPU NVIDIA: usando CPU")
+        device = "cpu"
     if device != "cpu":
         if hasattr(ort, "preload_dlls"):  # carga libs CUDA/cuDNN de los paquetes pip nvidia-*
             try:

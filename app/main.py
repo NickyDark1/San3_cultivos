@@ -122,7 +122,8 @@ class CropRequest(BaseModel):
     vegetation_prompts: list[str] | None = Field(None, max_length=10)
     soil_prompts: list[str] | None = Field(None, max_length=10)
     threshold: float = Field(0.35, ge=0.05, le=0.95)
-    vari_healthy: float = Field(0.05, ge=-0.5, le=0.5)
+    hue_healthy: float = Field(60.0, ge=40.0, le=120.0)  # tono mínimo (°) para "verde"
+    soil_similarity: float = Field(4.0, ge=0.0, le=30.0)  # tolerancia para "tierra entre plantas"
 
 
 @app.post("/analyze/crops")
@@ -130,7 +131,9 @@ def analyze_crops(req: CropRequest):
     m = model()
     if not m.has_image(req.image_id) or req.image_id not in state["images"]:
         raise HTTPException(404, "Imagen no encontrada en caché; súbela de nuevo")
-    params = CropParams(threshold=req.threshold, vari_healthy=req.vari_healthy)
+    params = CropParams(
+        threshold=req.threshold, hue_healthy=req.hue_healthy, soil_similarity=req.soil_similarity
+    )
     if req.vegetation_prompts:
         params.vegetation_prompts = [p for p in req.vegetation_prompts if p.strip()]
     if req.soil_prompts:

@@ -3,7 +3,21 @@
 Analiza fotos de cultivos y dice si la vegetación está **saludable**, **estresada** o si el terreno está **árido**.
 
 1. **SAM 3** (`tepirale/sam3-ONNX`, variante `q4`) separa *vegetación* y *suelo* usando prompts de texto.
-2. **VARI** `(G-R)/(G+R-B)` sobre los píxeles de vegetación decide si están verdes (sanos) o amarillos/marrones (estresados).
+2. **El color de cada píxel** de vegetación decide su estado:
+
+| Píxel dentro de una planta | Clase |
+|---|---|
+| Tono ≥ 60° (verde) | 🟩 sana |
+| Tono 40°–60° (amarillo) | 🟨 estresada (amarilleo) |
+| Tono < 40° y **color parecido al suelo de esa foto** | 🟫 tierra entre hojas → cuenta como suelo |
+| Tono < 40° y **no** parecido al suelo | 🟨 estresada (hoja seca) |
+| Muy oscuro o gris | ignorado (sombra) |
+
+El "parecido al suelo" se aprende en cada foto con los píxeles que SAM 3 marcó como suelo (distancia de Mahalanobis en cromaticidad, insensible al brillo). Así la tierra que asoma entre las hojas no se cuenta como planta estresada.
+
+3. **Veredicto** según el % de vegetación sana: ≥ 70% saludable · 40–70% estrés moderado · < 40% estrés severo · mucho suelo y poca vegetación → árido.
+
+Las máscaras de SAM 3 se guardan en caché: mover los sliders de **Calibración** en la página solo recalcula el color (casi instantáneo).
 
 La app **detecta la GPU sola**: si `onnxruntime` ve CUDA usa la GPU, si no usa CPU. `GET /health` indica cuál está usando (`"device": "cuda"` o `"cpu"`).
 
@@ -61,7 +75,7 @@ Abre http://localhost:8000. Usa `onnxruntime` de CPU (imagen liviana) y guarda l
 |---|---|---|
 | GET | `/health` | estado, variante y dispositivo (`cuda`/`cpu`) |
 | POST | `/images` | subir imagen (multipart `file`) → `image_id` (corre el vision encoder) |
-| POST | `/analyze/crops` | `{image_id, threshold?, vari_healthy?, vegetation_prompts?, soil_prompts?}` → veredicto, % de cobertura y máscara de colores |
+| POST | `/analyze/crops` | `{image_id, threshold?, hue_healthy?, soil_similarity?, vegetation_prompts?, soil_prompts?}` → veredicto, % de cobertura y máscara de colores |
 | POST | `/segment` | `{image_id, prompts: [...], threshold?}` → segmentación libre por texto |
 
 El `image_id` vive en la memoria de cada instancia. Si Cloud Run atiende otra instancia y responde 404, la página vuelve a subir la imagen sola.
@@ -78,6 +92,7 @@ El `image_id` vive en la memoria de cada instancia. Si Cloud Run atiende otra in
 
 ## Limitaciones
 
-- VARI usa solo RGB: la luz (sombras, atardecer, sobreexposición) lo afecta. El umbral `vari_healthy` (0.05 por defecto) se puede calibrar con fotos propias.
+- El análisis usa solo RGB: la luz (atardecer, sobreexposición, bruma) cambia los tonos. Calibra `hue_healthy` (60° por defecto) con fotos propias de plantas que sepas sanas y secas.
+- Una hoja seca muy parecida en color a la tierra puede contarse como tierra; sube o baja `soil_similarity` (4 por defecto) según tus fotos.
 - Funciona mejor con fotos a nivel de campo o desde dron a baja altura.
 - Licencia de los pesos: **SAM License** de Meta (no Apache). Revísala antes de un uso comercial.
