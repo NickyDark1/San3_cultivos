@@ -113,7 +113,8 @@
       <div class="panel">
         <h3>Delimitar parcelas</h3>
         <label class="f">Prompts</label>
-        <input type="text" data-p="prompts" value="agricultural field, crop field, farmland plot">
+        <input type="text" data-p="prompts" value="plot of land, field, crop field">
+        <div class="hint">Evita "agricultural field": SAM 3 lo interpreta como toda la imagen.</div>
         <label class="f">Mosaico <span class="slow">reanaliza</span></label>
         <select data-p="tiles">
           <option value="1">1×1 · rápido</option>
@@ -121,8 +122,9 @@
           <option value="3">3×3 · parcelas pequeñas</option>
         </select>
         <div class="hint">Divide la imagen para encontrar más parcelas (SAM 3 detecta hasta 200 por pasada).</div>
-        <div class="row" style="margin-top:10px"><span>Umbral SAM 3<span class="slow">reanaliza</span></span><b data-out="threshold">0.30</b></div>
-        <input type="range" data-p="threshold" min="0.05" max="0.8" step="0.05" value="0.3" data-fmt="2">
+        <div class="row" style="margin-top:10px"><span>Umbral SAM 3<span class="slow">reanaliza</span></span><b data-out="threshold">0.10</b></div>
+        <input type="range" data-p="threshold" min="0.02" max="0.6" step="0.02" value="0.1" data-fmt="2">
+        <div class="hint">Las parcelas individuales puntúan bajo (0.1–0.5): subirlo deja solo las más claras.</div>
         <div class="row" style="margin-top:10px"><span>Área mínima de parcela<span class="slow">reanaliza</span></span><b data-out="min_area_pct">0.02%</b></div>
         <input type="range" data-p="min_area_pct" min="0" max="1" step="0.01" value="0.02" data-fmt="pct">
         <button class="primary run-btn" style="margin-top:12px">Delimitar y analizar</button>

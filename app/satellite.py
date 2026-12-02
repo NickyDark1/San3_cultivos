@@ -19,7 +19,7 @@ from PIL import Image
 from .crops import hsv, vari
 from .sam3 import Sam3
 
-DEFAULT_PROMPTS = ["agricultural field", "crop field", "farmland plot"]
+DEFAULT_PROMPTS = ["plot of land", "field", "crop field"]  # ver README: "agricultural field" devuelve la imagen entera
 
 CLASS_COLORS = {  # RGBA
     "vigorosa": (34, 170, 70, 165),
@@ -33,7 +33,7 @@ CLASS_LABELS = {"vigorosa": "Vegetación vigorosa", "moderada": "Vegetación mod
 class SatParams:
     prompts: list[str] = field(default_factory=lambda: list(DEFAULT_PROMPTS))
     tiles: int = 2  # 1 = imagen completa; 2 = 2x2; 3 = 3x3
-    threshold: float = 0.3  # umbral SAM 3
+    threshold: float = 0.1  # umbral SAM 3 (las parcelas individuales puntúan bajo: 0.1-0.5)
     min_area_pct: float = 0.02  # descarta parcelas más pequeñas (% de la imagen)
     max_area_pct: float = 20.0  # descarta máscaras gigantes (p. ej. "todo el campo")
     hue_green: float = 65.0  # tono mínimo (°) para considerar un píxel verde

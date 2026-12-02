@@ -173,7 +173,7 @@ class SatRequest(BaseModel):
     image_id: str
     prompts: list[str] | None = Field(None, max_length=8)
     tiles: int = Field(2, ge=1, le=4)
-    threshold: float = Field(0.3, ge=0.05, le=0.95)
+    threshold: float = Field(0.1, ge=0.02, le=0.95)
     min_area_pct: float = Field(0.02, ge=0.0, le=10.0)
     max_area_pct: float = Field(20.0, ge=1.0, le=100.0)
     hue_green: float = Field(65.0, ge=40.0, le=120.0)
