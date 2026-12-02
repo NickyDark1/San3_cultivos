@@ -14,6 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SAM3_MODEL_DIR=/models \
     SAM3_VARIANT=${SAM3_VARIANT} \
     SAM3_DEVICE=auto \
+    SAM3_DATA_DIR=/data \
     HF_HOME=/models/.hf \
     PYTHONPATH=/srv \
     PORT=8080
@@ -22,17 +23,20 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install -r requirements.txt "${ORT_PACKAGE}"
 
-COPY app ./app
-COPY static ./static
-
 # Modelos dentro de la imagen: Cloud Run no tiene disco persistente y así el arranque
 # no depende de Hugging Face. (Local: BAKE_MODELS=0 y se descargan a un volumen.)
-RUN mkdir -p /models && if [ "$BAKE_MODELS" = "1" ]; then \
+# Va ANTES de copiar el resto del código: un cambio en la app no vuelve a descargar los modelos.
+COPY app/sam3.py ./app/sam3.py
+RUN touch app/__init__.py && mkdir -p /models && if [ "$BAKE_MODELS" = "1" ]; then \
       python -c "from pathlib import Path; from app.sam3 import ensure_models; ensure_models(Path('/models'), '${SAM3_VARIANT}')" \
       && rm -rf /models/.hf /models/.cache; \
     fi
 
-RUN useradd -m appuser && chown -R appuser /models
+COPY app ./app
+COPY static ./static
+
+# /data = historial (volumen local, o bucket de Cloud Storage montado en Cloud Run)
+RUN useradd -m appuser && mkdir -p /data && chown -R appuser /models /data
 USER appuser
 WORKDIR /home/appuser
 

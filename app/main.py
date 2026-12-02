@@ -3,41 +3,53 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import logging
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
-from . import crops
+from . import crops, history, satellite
 from .crops import CropParams
 from .sam3 import Sam3, from_env
+from .satellite import SatParams
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
 
-MAX_SIDE = 1600  # las máscaras se devuelven a este tamaño máximo
-MAX_UPLOAD = 20 * 1024 * 1024
+MAX_SIDE = 2048  # las imágenes se procesan a este tamaño máximo
+MAX_UPLOAD = 25 * 1024 * 1024
+MAX_IMAGES = 6  # imágenes en memoria (para color, mosaico y recodificar)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-state: dict = {"model": None, "sizes": {}, "images": OrderedDict()}
+# images[id] = (imagen procesada, escala original/procesada)
+state: dict = {"model": None, "images": OrderedDict()}
+
+
+def get_image(image_id: str) -> Image.Image | None:
+    entry = state["images"].get(image_id)
+    return entry[0] if entry else None
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     t0 = time.perf_counter()
-    state["model"] = from_env()
-    log.info("Modelo listo en %.1fs", time.perf_counter() - t0)
+    m = from_env()
+    m.image_provider = get_image
+    state["model"] = m
+    log.info("Modelo listo en %.1fs · historial en %s (persistente=%s)", time.perf_counter() - t0,
+             history.root(), history.is_persistent())
     yield
 
 
-app = FastAPI(title="SAM 3 ONNX", lifespan=lifespan)
+app = FastAPI(title="SAM 3 · Cultivos", lifespan=lifespan)
 
 
 def model() -> Sam3:
@@ -46,32 +58,54 @@ def model() -> Sam3:
     return state["model"]
 
 
+def image_or_404(image_id: str) -> tuple[Image.Image, float]:
+    entry = state["images"].get(image_id)
+    if entry is None:
+        raise HTTPException(404, "Imagen no encontrada en esta instancia; súbela de nuevo")
+    state["images"].move_to_end(image_id)
+    return entry
+
+
+def png_b64(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 @app.get("/health")
 def health():
     m = state["model"]
-    return {"ready": m is not None, "variant": m.variant if m else None, "device": m.device if m else None}
+    return {
+        "ready": m is not None,
+        "variant": m.variant if m else None,
+        "device": m.device if m else None,
+        "history_persistent": history.is_persistent(),
+    }
 
 
 @app.post("/images")
-def upload_image(file: UploadFile = File(...)):
+def upload_image(file: UploadFile = File(...), encode: bool = True):
+    """Sube una imagen. encode=false solo la guarda (el análisis satelital codifica por teselas)."""
     data = file.file.read(MAX_UPLOAD + 1)
     if len(data) > MAX_UPLOAD:
-        raise HTTPException(413, "Imagen demasiado grande (máx 20 MB)")
+        raise HTTPException(413, "Imagen demasiado grande (máx 25 MB)")
     try:
         img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     except Exception:
         raise HTTPException(400, "No es una imagen válida")
+    orig_w = img.size[0]
     img.thumbnail((MAX_SIDE, MAX_SIDE))
     image_id = hashlib.sha1(data).hexdigest()[:16]
-    secs = model().encode_image(image_id, img)
-    state["sizes"][image_id] = img.size
-    state["images"][image_id] = img  # se guarda para el análisis de color (VARI)
+    state["images"][image_id] = (img, orig_w / img.size[0])
     state["images"].move_to_end(image_id)
-    while len(state["images"]) > 5:
+    while len(state["images"]) > MAX_IMAGES:
         state["images"].popitem(last=False)
-    return {"image_id": image_id, "width": img.size[0], "height": img.size[1], "encode_seconds": round(secs, 2)}
+    secs = model().encode_image(image_id, img) if encode else 0.0
+    return {"image_id": image_id, "width": img.size[0], "height": img.size[1],
+            "original_width": orig_w, "encode_seconds": round(secs, 2)}
 
 
+# ---------------- Detección (cajas + máscaras) ----------------
 class SegmentRequest(BaseModel):
     image_id: str
     prompts: list[str] = Field(min_length=1, max_length=10)
@@ -80,43 +114,34 @@ class SegmentRequest(BaseModel):
 
 
 def _mask_png(mask) -> str:
-    buf = io.BytesIO()
     alpha = Image.fromarray(mask.astype("uint8") * 255)  # modo "L"
     white = Image.new("L", alpha.size, 255)
-    Image.merge("LA", (white, alpha)).save(buf, format="PNG", optimize=True)  # alfa = máscara
-    return base64.b64encode(buf.getvalue()).decode()
+    return png_b64(Image.merge("LA", (white, alpha)))  # alfa = máscara
 
 
 @app.post("/segment")
 def segment(req: SegmentRequest):
     m = model()
-    if not m.has_image(req.image_id) or req.image_id not in state["sizes"]:
-        raise HTTPException(404, "Imagen no encontrada en caché; súbela de nuevo")
-    size = state["sizes"][req.image_id]
+    img, _ = image_or_404(req.image_id)
     t0 = time.perf_counter()
     results = []
     for prompt in req.prompts:
         prompt = prompt.strip()
         if not prompt:
             continue
-        dets = m.segment(req.image_id, prompt, size, req.threshold, req.mask_threshold)
-        results.append(
-            {
-                "prompt": prompt,
-                "detections": [
-                    {
-                        "score": round(d.score, 4),
-                        "box": [round(v, 1) for v in d.box],
-                        "area": int(d.mask.sum()),
-                        "mask_png": _mask_png(d.mask),
-                    }
-                    for d in dets
-                ],
-            }
-        )
+        dets = m.segment(req.image_id, prompt, img.size, req.threshold, req.mask_threshold, max_detections=100)
+        results.append({
+            "prompt": prompt,
+            "detections": [
+                {"score": round(d.score, 4), "box": [round(v, 1) for v in d.box],
+                 "area": int(d.mask.sum()), "mask_png": _mask_png(d.mask)}
+                for d in dets
+            ],
+        })
     return {"results": results, "seconds": round(time.perf_counter() - t0, 2)}
 
 
+# ---------------- Salud del cultivo (foto de campo) ----------------
 class CropRequest(BaseModel):
     image_id: str
     vegetation_prompts: list[str] | None = Field(None, max_length=10)
@@ -129,23 +154,106 @@ class CropRequest(BaseModel):
 @app.post("/analyze/crops")
 def analyze_crops(req: CropRequest):
     m = model()
-    if not m.has_image(req.image_id) or req.image_id not in state["images"]:
-        raise HTTPException(404, "Imagen no encontrada en caché; súbela de nuevo")
-    params = CropParams(
-        threshold=req.threshold, hue_healthy=req.hue_healthy, soil_similarity=req.soil_similarity
-    )
+    img, _ = image_or_404(req.image_id)
+    params = CropParams(threshold=req.threshold, hue_healthy=req.hue_healthy, soil_similarity=req.soil_similarity)
     if req.vegetation_prompts:
         params.vegetation_prompts = [p for p in req.vegetation_prompts if p.strip()]
     if req.soil_prompts:
         params.soil_prompts = [p for p in req.soil_prompts if p.strip()]
     t0 = time.perf_counter()
-    res = crops.analyze(m, req.image_id, state["images"][req.image_id], params)
-    buf = io.BytesIO()
-    res.pop("overlay").save(buf, format="PNG", optimize=True)
-    res["overlay_png"] = base64.b64encode(buf.getvalue()).decode()
+    res = crops.analyze(m, req.image_id, img, params)
+    res["overlay_png"] = png_b64(res.pop("overlay"))
     res["prompts"] = {"vegetacion": params.vegetation_prompts, "suelo": params.soil_prompts}
     res["seconds"] = round(time.perf_counter() - t0, 2)
     return res
+
+
+# ---------------- Satelital (parcelas) ----------------
+class SatRequest(BaseModel):
+    image_id: str
+    prompts: list[str] | None = Field(None, max_length=8)
+    tiles: int = Field(2, ge=1, le=4)
+    threshold: float = Field(0.3, ge=0.05, le=0.95)
+    min_area_pct: float = Field(0.02, ge=0.0, le=10.0)
+    max_area_pct: float = Field(20.0, ge=1.0, le=100.0)
+    hue_green: float = Field(65.0, ge=40.0, le=120.0)
+    vigor_min: float = Field(0.6, ge=0.0, le=1.0)
+    bare_max: float = Field(0.25, ge=0.0, le=1.0)
+    meters_per_pixel: float | None = Field(None, gt=0, le=1000)
+
+
+@app.post("/analyze/satellite")
+def analyze_satellite(req: SatRequest):
+    m = model()
+    img, scale = image_or_404(req.image_id)
+    p = SatParams(
+        tiles=req.tiles, threshold=req.threshold, min_area_pct=req.min_area_pct, max_area_pct=req.max_area_pct,
+        hue_green=req.hue_green, vigor_min=req.vigor_min, bare_max=min(req.bare_max, req.vigor_min),
+        meters_per_pixel=req.meters_per_pixel,
+    )
+    if req.prompts:
+        p.prompts = [x.strip() for x in req.prompts if x.strip()] or p.prompts
+    t0 = time.perf_counter()
+    res = satellite.analyze(m, req.image_id, img, p, scale=scale)
+    res["overlay_png"] = png_b64(res.pop("overlay"))
+    res["labels_png"] = png_b64(res.pop("labels"))
+    res["seconds"] = round(time.perf_counter() - t0, 2)
+    return res
+
+
+# ---------------- Historial ----------------
+@app.get("/history")
+def history_list(kind: str | None = None):
+    return {"items": history.list_items(kind), "persistent": history.is_persistent()}
+
+
+@app.post("/history")
+def history_save(
+    kind: str = Form(...),
+    name: str = Form(""),
+    captured_at: str = Form(""),
+    note: str = Form(""),
+    params: str = Form("{}"),
+    summary: str = Form("{}"),
+    results: str = Form("{}"),
+    original: UploadFile = File(...),
+    overlay: UploadFile = File(...),
+):
+    try:
+        item = history.save(
+            kind, name, captured_at or None, note, json.loads(params), json.loads(summary), json.loads(results),
+            original.file.read(MAX_UPLOAD + 1), overlay.file.read(MAX_UPLOAD + 1),
+        )
+    except (ValueError, json.JSONDecodeError) as e:
+        raise HTTPException(400, str(e))
+    except OSError:
+        raise HTTPException(400, "Imagen u overlay inválidos")
+    return item
+
+
+@app.get("/history/{item_id}")
+def history_get(item_id: str):
+    try:
+        return history.get(item_id)
+    except (KeyError, FileNotFoundError):
+        raise HTTPException(404, "No existe en el historial")
+
+
+@app.get("/history/{item_id}/{name}")
+def history_file(item_id: str, name: str):
+    try:
+        return FileResponse(history.file_path(item_id, name), headers={"Cache-Control": "max-age=86400"})
+    except (KeyError, FileNotFoundError):
+        raise HTTPException(404, "Archivo no encontrado")
+
+
+@app.delete("/history/{item_id}")
+def history_delete(item_id: str):
+    try:
+        history.delete(item_id)
+    except (KeyError, FileNotFoundError):
+        raise HTTPException(404, "No existe en el historial")
+    return {"deleted": item_id}
 
 
 @app.get("/")

@@ -150,6 +150,7 @@ class Sam3:
         self._img_cache: OrderedDict[str, list[np.ndarray]] = OrderedDict()
         self._txt_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._cache_size = cache_size
+        self.image_provider = None  # callable(image_id) -> PIL.Image | None (lo pone la app)
         self._lock = threading.Lock()  # ORT en CPU ya usa todos los núcleos: serializamos
 
     # ---------- encoders ----------
@@ -197,6 +198,12 @@ class Sam3:
         mask_threshold: float = 0.5,
         max_detections: int = 50,
     ) -> list[Detection]:
+        if image_id not in self._img_cache:
+            # El embedding salió de la caché (LRU): si la app aún tiene la imagen, se recodifica.
+            img = self.image_provider(image_id) if self.image_provider else None
+            if img is None:
+                raise KeyError(image_id)
+            self.encode_image(image_id, img)
         fpn = self._img_cache[image_id]
         feats, mask = self.encode_text(prompt)
         with self._lock:

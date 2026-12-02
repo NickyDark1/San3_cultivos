@@ -17,7 +17,9 @@ services:
       SAM3_IMAGE_CACHE: "3"     # imágenes codificadas en RAM (~110 MB c/u)
     volumes:
       - sam3-models:/models
+      - sam3-data:/data         # historial de análisis (persiste entre reinicios)
     restart: unless-stopped
 
 volumes:
   sam3-models:
+  sam3-data:
