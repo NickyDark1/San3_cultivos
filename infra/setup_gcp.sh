@@ -86,8 +86,11 @@ if gcloud storage ls "gs://$BUCKET/$MODEL_PATH/tokenizer.json" >/dev/null 2>&1; 
   echo "   ya está en el bucket"
 else
   TMP=$(mktemp -d)
-  python3 -m pip install --quiet --user "huggingface_hub==0.27.1"
-  python3 - "$TMP" "$VARIANT" <<'PY'
+  # entorno virtual temporal: no toca los paquetes de Python del usuario
+  python3 -m venv "$TMP/venv"
+  VPY="$TMP/venv/bin/python"; [ -x "$VPY" ] || VPY="$TMP/venv/Scripts/python.exe"
+  "$VPY" -m pip install --quiet "huggingface_hub==0.27.1"
+  "$VPY" - "$TMP" "$VARIANT" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
 dest, v = sys.argv[1], sys.argv[2]
@@ -95,7 +98,7 @@ sfx = "" if v == "fp32" else f"_{v}"
 snapshot_download("tepirale/sam3-ONNX", local_dir=dest,
     allow_patterns=[f"onnx/{c}{sfx}.onnx*" for c in ("vision_encoder", "text_encoder", "prompt_decoder")] + ["*.json"])
 PY
-  rm -rf "$TMP/.cache"
+  rm -rf "$TMP/.cache" "$TMP/venv"
   gcloud storage cp -r "$TMP/onnx" "$TMP"/*.json "gs://$BUCKET/$MODEL_PATH/"
   rm -rf "$TMP"
 fi
