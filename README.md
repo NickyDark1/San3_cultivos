@@ -45,42 +45,44 @@ Las máscaras/parcelas de SAM 3 se **cachean**: mover los umbrales de clasificac
 
 ---
 
-## Desplegar en Google Cloud Run con GPU (desde GitHub)
+## Despliegue automático (CI/CD: GitHub Actions → Cloud Run)
 
-### 1. Subir a GitHub
-Sube el contenido de esta carpeta (descomprimido) a un repositorio, con el `Dockerfile` en la raíz. Los modelos **no** van en el repo: se descargan durante el build.
+```
+push a dev  ─┐                    ┌─ san3-cultivos-dev   → predicciones_dev.txt
+             ├─ test ─ build/push ┤
+push a prod ─┘                    └─ san3-cultivos-prod  → predicciones_prod.txt
+```
 
-### 2. Crear el servicio
-Cloud Run → **Crear servicio** → *Implementar continuamente a partir de un repositorio* → **Cloud Build**:
+Pipeline [.github/workflows/deploy.yml](.github/workflows/deploy.yml), se ejecuta en **cada push a `dev` o `prod`**:
 
-| Campo | Valor |
+| Etapa | Qué hace |
 |---|---|
-| Tipo de compilación | **Dockerfile**, ruta `/Dockerfile` |
-| Región | una con L4, p. ej. `europe-west1` o `us-central1` |
-| Puerto del contenedor | **8080** (comando y argumentos vacíos) |
-| Memoria / CPU | **16 GiB / 4 CPU** |
-| GPU | **NVIDIA L4 × 1**, *Sin redundancia zonal* |
-| Instancias mín / máx | **0 / 1** (0 = se apaga sin tráfico y no cobra GPU) |
-| Concurrencia | 4 |
-| Tiempo de espera de solicitud | 300 s |
+| **test** | Se autentica en GCP (Workload Identity, sin llaves), baja el **modelo** (`gs://<bucket>/models/sam3-q4`) y los **datos de prueba** (`gs://<bucket>/test-data`) del bucket —ninguno está en el repo— y corre `pytest` en CPU. |
+| **build-deploy** | Solo si los tests pasan: `docker build` con el `Dockerfile` del repo, push a Artifact Registry y `gcloud run deploy san3-cultivos-<rama>`. Al final comprueba `/health`. |
 
-> **Timeout de Cloud Build:** la imagen pesa ~4–5 GB (librerías CUDA + modelos). Si el build falla por tiempo, sube el timeout del activador a 30 min.
+Pruebas ([tests/](tests/)):
+- `test_model_responds` — con una entrada definida (imagen de referencia + prompt `field`) el modelo responde: tensores de entrada correctos, ≥ N detecciones, puntuaciones en [umbral, 1], máscaras y cajas dentro de la imagen.
+- `test_metric_regression` — el análisis satelital de la imagen de referencia no cambia significativamente: nº de parcelas dentro de ±15% y cobertura dentro de ±5 puntos de la línea base de `expected_metrics.json` (en el bucket).
+- `test_api_logs_prediction` — una llamada a la API escribe una línea en `predicciones_<env>.txt`.
+- `test_storage.py` — historial y registro de predicciones (sin modelo).
 
-### 3. Historial persistente (bucket de Cloud Storage)
-El contenedor de Cloud Run **no tiene disco persistente**: sin esto, el historial se borra cuando la instancia se apaga (la pestaña Historial lo avisa).
+**Modelo:** el contenedor no lo trae; al arrancar lo copia desde `SAM3_MODEL_URI` (bucket).
+**Predicciones:** cada llamada a `/segment`, `/analyze/crops` y `/analyze/satellite` añade una línea JSON (fecha, entorno, revisión, endpoint, parámetros, resultado, segundos, dispositivo) a `gs://<bucket>/predictions/predicciones_<dev|prod>.txt` (append con `compose` de Cloud Storage, seguro con varias instancias).
 
-1. Crea un bucket en Cloud Storage (misma región que el servicio), p. ej. `san3-cultivos-historial`.
-2. En el servicio → *Editar e implementar nueva revisión* → pestaña **Volúmenes** → *Agregar volumen* → tipo **Cloud Storage bucket** → elige el bucket.
-3. En el contenedor → **Activaciones de volumen** → monta ese volumen en la ruta **`/data`**.
-4. La cuenta de servicio del servicio necesita el rol **Storage Object User** sobre el bucket.
+### Puesta en marcha (una vez)
+1. **Cloud Shell** (icono `>_` en la consola de GCP) con el proyecto seleccionado:
+   ```bash
+   git clone https://github.com/NickyDark1/San3_cultivos.git && cd San3_cultivos
+   bash infra/setup_gcp.sh
+   ```
+   Crea bucket, Artifact Registry, cuentas de servicio, Workload Identity y sube el modelo. Imprime las variables para GitHub.
+2. **Datos de prueba:** sube la carpeta `datos_bucket/test-data/` (imagen + `expected_metrics.json`) a `gs://<bucket>/test-data/`.
+3. **GitHub** → Settings → Secrets and variables → Actions → *Variables*: crea las 7 variables que imprimió el script.
+4. Crea las ramas `dev` y `prod` y haz push: cada push despliega su servicio.
 
-Si al guardar aparece un error de permisos, añade en el volumen las opciones de montaje `uid=1000` y `gid=1000` (el contenedor corre como usuario 1000).
+> **Cuota de GPU:** dos servicios con L4 necesitan cuota para 2 GPU en la región. Si solo tienes 1, en GitHub → Settings → Environments → `dev` añade la variable `CLOUD_RUN_GPU = 0` (dev en CPU, lento) o pide más cuota.
 
-### 4. Probar
-Abre la URL del servicio: arriba debe decir **"Modelo q4 · GPU"**. Si dice CPU, revisa en *Registros* la línea `Providers disponibles: ...`.
-
-### Costos y acceso
-La L4 se cobra mientras la instancia está activa; con **mínimo 0 instancias** se apaga sin tráfico. La app **no tiene usuarios ni contraseña**: si la URL es pública, cualquiera puede usarla, ver y **borrar** el historial. Para uso personal, activa *Requerir autenticación* en Cloud Run.
+Configuración de cada servicio (la pone el pipeline): 16 GiB / 4 CPU, L4 × 1 sin redundancia zonal, instancias 0–1, concurrencia 4, timeout 300 s, público (`--allow-unauthenticated`). La app no tiene usuarios: cualquiera con la URL puede usarla y borrar el historial.
 
 ---
 
@@ -118,9 +120,14 @@ El `image_id` vive en la memoria de cada instancia; si Cloud Run atiende otra in
 |---|---|---|
 | `SAM3_VARIANT` (build arg) | `q4` | `q4`, `uint8`, `int8`, `fp32`. **`q4f16` y `fp16` fallan** en onnxruntime según el repo del modelo. |
 | `SAM3_DEVICE` | `auto` | `auto`, `cpu`, `cuda` |
-| `SAM3_DATA_DIR` | `/data` | carpeta del historial |
+| `SAM3_MODEL_URI` | — | `gs://bucket/models/sam3-q4`: copia el modelo desde el bucket al arrancar. Sin ella, Hugging Face. |
+| `SAM3_ENV` | `local` | `dev` / `prod`: nombre del archivo `predicciones_<env>.txt` |
+| `PREDICTIONS_URI` | `<SAM3_DATA_DIR>/predictions` | carpeta o `gs://bucket/predictions` |
+| `SAM3_HISTORY_URI` | `<SAM3_DATA_DIR>/history` | carpeta o `gs://bucket/history/dev` |
+| `SAM3_DATA_DIR` | `/data` | carpeta local de datos |
 | `SAM3_THREADS` | `0` | hilos de CPU (0 = todos) |
 | `SAM3_IMAGE_CACHE` | `3` | imágenes codificadas en memoria (~110 MB c/u) |
+| `BAKE_MODELS` (build arg) | `0` | `1` = meter el modelo de Hugging Face en la imagen |
 | `ORT_PACKAGE` (build arg) | `onnxruntime-gpu[cuda,cudnn]==1.22.0` | CUDA 12 + cuDNN 9 vía pip. En local `onnxruntime==1.22.0`. |
 
 ## Limitaciones

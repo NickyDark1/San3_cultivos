@@ -1,13 +1,14 @@
-"""Historial de análisis en disco.
+"""Historial de análisis.
 
-<SAM3_DATA_DIR>/history/<id>/
+<raíz>/<id>/
     original.jpg   imagen original (máx 2048 px)
     overlay.png    capa del análisis (RGBA, mismo tamaño que la original)
     thumb.jpg      miniatura original+análisis para la lista
     meta.json      tipo, nombre, fechas, nota, parámetros, resumen y resultados
 
-En local SAM3_DATA_DIR es un volumen de Docker. En Cloud Run conviene montar un bucket de
-Cloud Storage en esa ruta; si no, el historial se pierde cuando la instancia se recicla.
+La raíz se elige con SAM3_HISTORY_URI:
+  gs://bucket/history/dev   -> Cloud Storage (persistente; recomendado en Cloud Run)
+  (sin definir)             -> carpeta <SAM3_DATA_DIR>/history (volumen Docker en local)
 """
 from __future__ import annotations
 
@@ -15,37 +16,52 @@ import io
 import json
 import os
 import re
-import shutil
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from . import storage
+
 KINDS = {"salud", "deteccion", "satelital"}
+FILES = {"original.jpg": "image/jpeg", "overlay.png": "image/png", "thumb.jpg": "image/jpeg"}
 _ID = re.compile(r"^[0-9a-f]{12}$")
 MAX_SIDE = 2048
+_store = None
 
 
-def root() -> Path:
-    d = Path(os.getenv("SAM3_DATA_DIR", "/data")) / "history"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def store():
+    global _store
+    if _store is None:
+        uri = os.getenv("SAM3_HISTORY_URI") or os.path.join(os.getenv("SAM3_DATA_DIR", "/data"), "history")
+        _store = storage.from_uri(uri)
+    return _store
+
+
+def reset() -> None:
+    """Vuelve a leer la configuración (tests)."""
+    global _store
+    _store = None
+
+
+def root() -> str:
+    return store().describe()
 
 
 def is_persistent() -> bool:
-    """True si el directorio de datos es un punto de montaje (volumen Docker o bucket)."""
-    base = Path(os.getenv("SAM3_DATA_DIR", "/data"))
-    return os.getenv("SAM3_HISTORY_PERSISTENT") == "1" or (base.exists() and os.path.ismount(base))
+    return store().is_persistent()
 
 
-def _dir(item_id: str) -> Path:
+def _check(item_id: str) -> str:
     if not _ID.match(item_id):
         raise KeyError(item_id)
-    d = root() / item_id
-    if not d.is_dir():
-        raise KeyError(item_id)
-    return d
+    return item_id
+
+
+def _img_bytes(img: Image.Image, fmt: str, **kw) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, **kw)
+    return buf.getvalue()
 
 
 def save(
@@ -59,16 +75,10 @@ def save(
     ov = Image.open(io.BytesIO(overlay)).convert("RGBA")
     if ov.size != orig.size:
         ov = ov.resize(orig.size, Image.NEAREST)
-
-    item_id = uuid.uuid4().hex[:12]
-    d = root() / item_id
-    d.mkdir(parents=True)
-    orig.save(d / "original.jpg", quality=92)
-    ov.save(d / "overlay.png", optimize=True)
     thumb = Image.alpha_composite(orig.convert("RGBA"), ov).convert("RGB")
     thumb.thumbnail((480, 480))
-    thumb.save(d / "thumb.jpg", quality=85)
 
+    item_id = uuid.uuid4().hex[:12]
     meta = {
         "id": item_id,
         "kind": kind,
@@ -82,7 +92,12 @@ def save(
         "summary": summary,
         "results": results,
     }
-    (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    s = store()
+    s.put(f"{item_id}/original.jpg", _img_bytes(orig, "JPEG", quality=92), FILES["original.jpg"])
+    s.put(f"{item_id}/overlay.png", _img_bytes(ov, "PNG", optimize=True), FILES["overlay.png"])
+    s.put(f"{item_id}/thumb.jpg", _img_bytes(thumb, "JPEG", quality=85), FILES["thumb.jpg"])
+    # meta.json al final: un elemento sin meta.json no aparece en la lista (guardado incompleto)
+    s.put(f"{item_id}/meta.json", json.dumps(meta, ensure_ascii=False).encode("utf-8"), "application/json")
     return _public(meta)
 
 
@@ -92,13 +107,14 @@ def _public(meta: dict) -> dict:
 
 
 def list_items(kind: str | None = None) -> list[dict]:
+    s = store()
     items = []
-    for d in root().iterdir():
-        f = d / "meta.json"
-        if not f.is_file():
+    for key in s.list():
+        parts = key.split("/")
+        if len(parts) != 2 or parts[1] != "meta.json" or not _ID.match(parts[0]):
             continue
         try:
-            meta = json.loads(f.read_text(encoding="utf-8"))
+            meta = json.loads(s.get(key))
         except Exception:
             continue
         if kind and meta.get("kind") != kind:
@@ -110,14 +126,15 @@ def list_items(kind: str | None = None) -> list[dict]:
 
 
 def get(item_id: str) -> dict:
-    return json.loads((_dir(item_id) / "meta.json").read_text(encoding="utf-8"))
+    return json.loads(store().get(f"{_check(item_id)}/meta.json"))
 
 
-def file_path(item_id: str, name: str) -> Path:
-    if name not in {"original.jpg", "overlay.png", "thumb.jpg"}:
+def read_file(item_id: str, name: str) -> tuple[bytes, str]:
+    if name not in FILES:
         raise KeyError(name)
-    return _dir(item_id) / name
+    return store().get(f"{_check(item_id)}/{name}"), FILES[name]
 
 
 def delete(item_id: str) -> None:
-    shutil.rmtree(_dir(item_id))
+    if store().delete_prefix(_check(item_id)) == 0:
+        raise KeyError(item_id)

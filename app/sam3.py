@@ -35,12 +35,45 @@ def _suffix(variant: str) -> str:
     return "" if variant in ("", "fp32") else f"_{variant}"
 
 
-def ensure_models(model_dir: Path, variant: str) -> None:
-    """Descarga los .onnx de la variante (y tokenizer) si no están en model_dir."""
+def download_gcs_prefix(uri: str, dest: Path, only: list[str] | None = None) -> int:
+    """Copia gs://bucket/prefix/** a dest conservando la estructura. Devuelve nº de archivos."""
+    from google.cloud import storage
+
+    bucket_name, _, prefix = uri[5:].partition("/")
+    prefix = prefix.strip("/")
+    client = storage.Client()
+    n = 0
+    for blob in client.list_blobs(bucket_name, prefix=prefix + "/" if prefix else None):
+        rel = blob.name[len(prefix) + 1:] if prefix else blob.name
+        if not rel or rel.endswith("/") or (only and not any(rel.startswith(o) or rel == o for o in only)):
+            continue
+        target = dest / rel
+        if target.exists() and target.stat().st_size == blob.size:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(str(target))
+        n += 1
+    return n
+
+
+def ensure_models(model_dir: Path, variant: str, uri: str | None = None) -> None:
+    """Garantiza que los .onnx de la variante (y el tokenizer) estén en model_dir.
+
+    uri = gs://bucket/carpeta  -> los copia desde Cloud Storage (estructura: onnx/*.onnx*, tokenizer.json)
+    uri = None / hf            -> los descarga de Hugging Face (tepirale/sam3-ONNX)
+    """
     sfx = _suffix(variant)
     needed = [model_dir / "onnx" / f"{c}{sfx}.onnx" for c in COMPONENTS]
     needed.append(model_dir / "tokenizer.json")
     if all(p.exists() for p in needed):
+        return
+    if uri and uri.startswith("gs://"):
+        log.info("Descargando modelos '%s' desde %s en %s ...", variant, uri, model_dir)
+        n = download_gcs_prefix(uri, model_dir, [f"onnx/{c}{sfx}.onnx" for c in COMPONENTS] + ["tokenizer", "config", "special_tokens", "vocab", "merges"])
+        missing = [str(p) for p in needed if not p.exists()]
+        if missing:
+            raise FileNotFoundError(f"Faltan en {uri}: {missing}")
+        log.info("Modelos copiados desde el bucket (%d archivos)", n)
         return
     from huggingface_hub import snapshot_download
 
@@ -243,7 +276,7 @@ class Sam3:
 def from_env() -> Sam3:
     model_dir = Path(os.getenv("SAM3_MODEL_DIR", "/models"))
     variant = os.getenv("SAM3_VARIANT", "q4")
-    ensure_models(model_dir, variant)
+    ensure_models(model_dir, variant, os.getenv("SAM3_MODEL_URI") or None)
     return Sam3(
         model_dir,
         variant=variant,

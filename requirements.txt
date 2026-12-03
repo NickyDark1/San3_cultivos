@@ -6,3 +6,4 @@ pillow==11.1.0
 tokenizers==0.21.0
 huggingface_hub==0.27.1
 # onnxruntime se instala en el Dockerfile (GPU o CPU según ARG ORT_PACKAGE)
+google-cloud-storage==2.19.0

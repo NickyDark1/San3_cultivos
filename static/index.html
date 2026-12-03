@@ -175,7 +175,7 @@
       <span class="grow"></span>
       <button class="secondary" id="h-refresh">Actualizar</button>
     </div>
-    <div class="warn" id="h-warn" hidden>El historial se guarda en un disco temporal: se perderá cuando el contenedor se reinicie. En Cloud Run monta un bucket de Cloud Storage en <code>/data</code> (ver README).</div>
+    <div class="warn" id="h-warn" hidden>El historial se guarda en un disco temporal: se perderá cuando el contenedor se reinicie. En Cloud Run define <code>SAM3_HISTORY_URI=gs://bucket/history</code> (ver README).</div>
     <div class="grid" id="h-grid"></div>
     <div class="panel empty" id="h-empty" hidden>Todavía no hay análisis guardados. Usa "Guardar en historial" en cualquier pestaña.</div>
   </div>

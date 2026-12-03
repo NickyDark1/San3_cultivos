@@ -1,0 +1,4 @@
+-r requirements.txt
+onnxruntime==1.22.0
+pytest==8.3.4
+httpx==0.28.1

@@ -1,0 +1,13 @@
+models/
+**/__pycache__
+*.pyc
+.venv/
+.env
+.git/
+*.zip
+.test-cache/
+.pytest_cache/
+datos_bucket/
+tests/
+.github/
+infra/

@@ -1,4 +1,6 @@
 # Imagen única para Cloud Run (GPU L4) y para local (CPU).
+# - El modelo NO va en el repo ni en la imagen: al arrancar se copia desde el bucket indicado en
+#   SAM3_MODEL_URI (gs://<bucket>/models/sam3-q4). Sin esa variable se descarga de Hugging Face.
 # - onnxruntime-gpu trae también el provider de CPU: si no hay GPU, la app usa CPU sola.
 # - CUDA 12 + cuDNN 9 llegan como paquetes pip (nvidia-*), no hace falta imagen base de NVIDIA;
 #   el driver lo pone Cloud Run.
@@ -6,7 +8,7 @@ FROM python:3.11-slim
 
 ARG ORT_PACKAGE="onnxruntime-gpu[cuda,cudnn]==1.22.0"
 ARG SAM3_VARIANT=q4
-ARG BAKE_MODELS=1
+ARG BAKE_MODELS=0
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -23,8 +25,7 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install -r requirements.txt "${ORT_PACKAGE}"
 
-# Modelos dentro de la imagen: Cloud Run no tiene disco persistente y así el arranque
-# no depende de Hugging Face. (Local: BAKE_MODELS=0 y se descargan a un volumen.)
+# Opcional (BAKE_MODELS=1): meter los modelos de Hugging Face dentro de la imagen.
 # Va ANTES de copiar el resto del código: un cambio en la app no vuelve a descargar los modelos.
 COPY app/sam3.py ./app/sam3.py
 RUN touch app/__init__.py && mkdir -p /models && if [ "$BAKE_MODELS" = "1" ]; then \
@@ -35,7 +36,8 @@ RUN touch app/__init__.py && mkdir -p /models && if [ "$BAKE_MODELS" = "1" ]; th
 COPY app ./app
 COPY static ./static
 
-# /data = historial (volumen local, o bucket de Cloud Storage montado en Cloud Run)
+# /data = historial y predicciones en local (volumen). En Cloud Run van al bucket
+# (SAM3_HISTORY_URI y PREDICTIONS_URI = gs://...).
 RUN useradd -m appuser && mkdir -p /data && chown -R appuser /models /data
 USER appuser
 WORKDIR /home/appuser

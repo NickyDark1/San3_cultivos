@@ -10,13 +10,13 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
-from . import crops, history, satellite
+from . import crops, history, predictions, satellite
 from .crops import CropParams
 from .sam3 import Sam3, from_env
 from .satellite import SatParams
@@ -44,8 +44,8 @@ async def lifespan(_: FastAPI):
     m = from_env()
     m.image_provider = get_image
     state["model"] = m
-    log.info("Modelo listo en %.1fs · historial en %s (persistente=%s)", time.perf_counter() - t0,
-             history.root(), history.is_persistent())
+    log.info("Modelo listo en %.1fs · entorno=%s · historial en %s (persistente=%s) · predicciones en %s",
+             time.perf_counter() - t0, predictions.env(), history.root(), history.is_persistent(), predictions.target())
     yield
 
 
@@ -80,7 +80,16 @@ def health():
         "variant": m.variant if m else None,
         "device": m.device if m else None,
         "history_persistent": history.is_persistent(),
+        "env": predictions.env(),
+        "predictions": predictions.target(),
     }
+
+
+def log_prediction(bg: BackgroundTasks, endpoint: str, image_id: str, params: dict, result: dict, seconds: float):
+    """Añade una línea a predicciones_<env>.txt después de responder (no retrasa la respuesta)."""
+    m = state["model"]
+    bg.add_task(predictions.append,
+                predictions.make_record(endpoint, image_id, params, result, seconds, m.device if m else None))
 
 
 @app.post("/images")
@@ -120,7 +129,7 @@ def _mask_png(mask) -> str:
 
 
 @app.post("/segment")
-def segment(req: SegmentRequest):
+def segment(req: SegmentRequest, bg: BackgroundTasks):
     m = model()
     img, _ = image_or_404(req.image_id)
     t0 = time.perf_counter()
@@ -138,7 +147,12 @@ def segment(req: SegmentRequest):
                 for d in dets
             ],
         })
-    return {"results": results, "seconds": round(time.perf_counter() - t0, 2)}
+    secs = time.perf_counter() - t0
+    log_prediction(bg, "/segment", req.image_id, req.model_dump(exclude={"image_id"}),
+                   {"detecciones": {r["prompt"]: len(r["detections"]) for r in results},
+                    "max_score": {r["prompt"]: max((d["score"] for d in r["detections"]), default=0) for r in results}},
+                   secs)
+    return {"results": results, "seconds": round(secs, 2)}
 
 
 # ---------------- Salud del cultivo (foto de campo) ----------------
@@ -152,7 +166,7 @@ class CropRequest(BaseModel):
 
 
 @app.post("/analyze/crops")
-def analyze_crops(req: CropRequest):
+def analyze_crops(req: CropRequest, bg: BackgroundTasks):
     m = model()
     img, _ = image_or_404(req.image_id)
     params = CropParams(threshold=req.threshold, hue_healthy=req.hue_healthy, soil_similarity=req.soil_similarity)
@@ -164,7 +178,10 @@ def analyze_crops(req: CropRequest):
     res = crops.analyze(m, req.image_id, img, params)
     res["overlay_png"] = png_b64(res.pop("overlay"))
     res["prompts"] = {"vegetacion": params.vegetation_prompts, "suelo": params.soil_prompts}
-    res["seconds"] = round(time.perf_counter() - t0, 2)
+    secs = time.perf_counter() - t0
+    res["seconds"] = round(secs, 2)
+    log_prediction(bg, "/analyze/crops", req.image_id, req.model_dump(exclude={"image_id"}),
+                   {"veredicto": res.get("verdict"), "cobertura": res.get("coverage")}, secs)
     return res
 
 
@@ -183,7 +200,7 @@ class SatRequest(BaseModel):
 
 
 @app.post("/analyze/satellite")
-def analyze_satellite(req: SatRequest):
+def analyze_satellite(req: SatRequest, bg: BackgroundTasks):
     m = model()
     img, scale = image_or_404(req.image_id)
     p = SatParams(
@@ -197,7 +214,10 @@ def analyze_satellite(req: SatRequest):
     res = satellite.analyze(m, req.image_id, img, p, scale=scale)
     res["overlay_png"] = png_b64(res.pop("overlay"))
     res["labels_png"] = png_b64(res.pop("labels"))
-    res["seconds"] = round(time.perf_counter() - t0, 2)
+    secs = time.perf_counter() - t0
+    res["seconds"] = round(secs, 2)
+    log_prediction(bg, "/analyze/satellite", req.image_id, req.model_dump(exclude={"image_id"}),
+                   {"resumen": res.get("summary")}, secs)
     return res
 
 
@@ -242,7 +262,8 @@ def history_get(item_id: str):
 @app.get("/history/{item_id}/{name}")
 def history_file(item_id: str, name: str):
     try:
-        return FileResponse(history.file_path(item_id, name), headers={"Cache-Control": "max-age=86400"})
+        data, media = history.read_file(item_id, name)
+        return Response(data, media_type=media, headers={"Cache-Control": "max-age=86400"})
     except (KeyError, FileNotFoundError):
         raise HTTPException(404, "Archivo no encontrado")
 
